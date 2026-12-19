@@ -19,10 +19,12 @@ enum FeatureChecks {
     }
 
     @MainActor static let checks: [(String, @MainActor () async -> Void)] = [
+        ("single-instance", singleInstance),
         ("pins-hide", pinsHide),
         ("pin-keys", pinKeys),
         ("pin-clipboard", pinClipboard),
         ("countdown", countdown),
+        ("capture-finish", captureFinish),
         ("tool-colors", toolColors),
         ("mosaic", mosaic),
         ("item-styles", itemStyles),
@@ -87,6 +89,22 @@ enum FeatureChecks {
     }
 
     // MARK: - Checks
+
+    @MainActor static func singleInstance() async {
+        let url = outputDirectory.appendingPathComponent("instance-\(UUID().uuidString).lock")
+        defer { try? FileManager.default.removeItem(at: url) }
+        do {
+            guard let first = try lockMenuBarInstance(at: url) else { return expect(false, "the first copy can start") }
+            let duplicate = try lockMenuBarInstance(at: url)
+            expect(duplicate == nil, "two copies cannot both register the screenshot shortcut")
+            try first.close()
+            let reopened = try lockMenuBarInstance(at: url)
+            expect(reopened != nil, "relaunch works even though the lock file still exists")
+            try reopened?.close()
+        } catch {
+            expect(false, "instance lock: \(error.localizedDescription)")
+        }
+    }
 
     @MainActor static func pinsHide() async {
         let manager = PinManager.shared
@@ -320,6 +338,32 @@ enum FeatureChecks {
         guard let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { return nil }
         view.cacheDisplay(in: view.bounds, to: rep)
         return rep
+    }
+
+    @MainActor static func captureFinish() async {
+        guard let screen = NSScreen.main, let image = sampleRep().cgImage else { return expect(false, "screen and sample image") }
+        let snapshot = ScreenSnapshot(screen: screen, image: image)
+        for (name, chars, code, flags) in [("Return", "\r", UInt16(36), NSEvent.ModifierFlags()), ("⌘C", "c", 8, .command)] {
+            guard let session = CaptureSession.testing_beginCapture(snapshot),
+                  let view = session.testing_views.first, let window = view.window else { return expect(false, "capture starts") }
+            defer { if !session.isFinished { session.cancel() } }
+            window.setFrameOrigin(CGPoint(x: -8000, y: -8000))
+            func mouse(_ type: NSEvent.EventType) -> NSEvent {
+                NSEvent.mouseEvent(with: type, location: CGPoint(x: 100, y: 100), modifierFlags: [], timestamp: 0,
+                                   windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!
+            }
+            view.mouseDown(with: mouse(.leftMouseDown))
+            view.mouseUp(with: mouse(.leftMouseUp))
+            expect(view.hasSelection && CaptureSession.current === session, "one selection before \(name)")
+            let before = NSPasteboard.general.changeCount
+            view.keyDown(with: NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags, timestamp: 0,
+                                                windowNumber: window.windowNumber, context: nil, characters: chars,
+                                                charactersIgnoringModifiers: chars, isARepeat: false, keyCode: code)!)
+            expect(NSPasteboard.general.changeCount != before && NSPasteboard.general.data(forType: .png) != nil,
+                   "\(name) copies the selection on the first press")
+            expect(session.isFinished && CaptureSession.current == nil && window.contentView == nil,
+                   "\(name) closes the capture without a second selection")
+        }
     }
 
     @MainActor static func toolColors() async {

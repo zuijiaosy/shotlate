@@ -160,6 +160,14 @@ final class CaptureSession {
 
     var testing_views: [CaptureView] { views }
 
+    /// Use the real capture windows without reading the desktop or bringing them onscreen.
+    static func testing_beginCapture(_ snapshot: ScreenSnapshot) -> CaptureSession? {
+        guard current == nil, !isStarting else { return nil }
+        let session = CaptureSession(snapshots: [snapshot], windowFrames: [], previousApp: nil)
+        current = session
+        return session
+    }
+
     private init(previousApp: NSRunningApplication?) {
         self.previousApp = previousApp
     }
