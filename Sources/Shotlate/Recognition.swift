@@ -216,7 +216,7 @@ enum ImageTranslator {
         }
         let laidOut = TranslationLayout.layout(blocks: blocks, translations: translations, crop: cg, selection: bounds)
         let base = NSImage(cgImage: cg, size: rep.size)
-        let renderer = ContentRenderer(base: base, bounds: bounds, effect: { _ in base })
+        let renderer = ContentRenderer(base: base, bounds: bounds)
         guard let out = Exporter.render(renderer: renderer, selection: bounds, scale: CGFloat(cg.width) / rep.size.width, items: [],
                                         translation: laidOut)
         else { throw CocoaError(.fileWriteUnknown) }

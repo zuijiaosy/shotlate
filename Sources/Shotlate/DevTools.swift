@@ -138,7 +138,7 @@ enum DevTools {
         let laidOut = TranslationLayout.layout(blocks: blocks, translations: translations, crop: image, selection: bounds)
         for b in laidOut { print("  draw \(b.rect.integral) size \(b.fontSize) bold \(b.bold) bg \(b.background.hexString) fg \(b.foreground.hexString)") }
 
-        let renderer = ContentRenderer(base: NSImage(cgImage: image, size: bounds.size), bounds: bounds, effect: { _ in NSImage() })
+        let renderer = ContentRenderer(base: NSImage(cgImage: image, size: bounds.size), bounds: bounds)
         guard let rep = Exporter.render(renderer: renderer, selection: bounds, scale: scale, items: [], translation: laidOut),
               let data = Exporter.data(rep, format: .png)
         else { throw CocoaError(.fileWriteUnknown) }

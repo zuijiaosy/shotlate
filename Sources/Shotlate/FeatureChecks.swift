@@ -24,6 +24,7 @@ enum FeatureChecks {
         ("pin-clipboard", pinClipboard),
         ("countdown", countdown),
         ("tool-colors", toolColors),
+        ("mosaic", mosaic),
         ("item-styles", itemStyles),
         ("number-caption", numberCaption),
         ("scan-code", scanCode),
@@ -346,6 +347,109 @@ enum FeatureChecks {
         h.export().map { write($0, "tool-colors.png") }
     }
 
+    @MainActor static func mosaic() async {
+        // Read the sRGB bytes directly: colorAt can relabel them as calibrated RGB.
+        func pixel(_ rep: NSBitmapImageRep, _ x: Int, _ y: Int) -> [Int] {
+            var rgba = [Int](repeating: 0, count: 4)
+            rep.getPixel(&rgba, atX: x, y: y)
+            return rgba
+        }
+        func opaque(_ color: NSColor) -> [Int] {
+            [color.redComponent, color.greenComponent, color.blueComponent, 1].map { Int(($0 * 255).rounded()) }
+        }
+        let h = CaptureHarness()
+        let selection = CGRect(x: 40, y: 40, width: 600, height: 330)
+        h.select(selection)
+        h.key("4", code: 21)
+        guard let bar = h.view.subviews.compactMap({ $0 as? StyleBarView }).first,
+              let stack = bar.subviews.compactMap({ $0 as? NSStackView }).first,
+              let original = h.export() else { return expect(false, "mosaic controls and original image") }
+        func buttons() -> [ChromeButton] { stack.arrangedSubviews.compactMap { $0 as? ChromeButton } }
+        let modes = buttons().prefix(2)
+        expect(modes.compactMap(\.toolTip) == ["框选区域", "画笔涂抹"] && modes.first?.isActive == true,
+               "area is first and selected by default")
+        let swatches = buttons().filter { $0.toolTip == "颜色" }
+        guard swatches.count == StyleState.palette.count, buttons().last?.toolTip == "自定义颜色" else {
+            return expect(false, "area offers the palette and custom colors")
+        }
+        swatches[4].performClick(nil)
+        let start = CGPoint(x: 80.25, y: 76.25), end = CGPoint(x: 240.75, y: 100.75)
+        h.view.mouseDown(with: h.mouse(.leftMouseDown, start))
+        h.view.mouseDragged(with: h.mouse(.leftMouseDragged, end))
+        let blue = opaque(StyleState.palette[4])
+        expect(h.export().map { pixel($0, 200, 96) } == blue, "copying during a drag includes the visible mask")
+        h.view.mouseUp(with: h.mouse(.leftMouseUp, end))
+        guard case .mosaicRect? = h.view.testing_items.last?.shape, let area = h.export() else {
+            return expect(false, "4 draws a rectangular mask")
+        }
+        h.screenshot().map { write($0, "mosaic-rect.png") }
+        // The 2x crop starts at (40, 40) pt. Both fractional edges must round outwards.
+        expect((72..<122).allSatisfy { y in (80..<402).allSatisfy { x in pixel(area, x, y) == blue } },
+               "every pixel over text and background is the same opaque blue, including the edges")
+        expect(pixel(area, 79, 80) == pixel(original, 79, 80)
+               && pixel(area, 402, 80) == pixel(original, 402, 80), "pixels outside the mask are unchanged")
+
+        let custom = NSColor(srgbRed: 0.35, green: 0.12, blue: 0.54, alpha: 0.2)
+        h.view.testing_applyStyle(.color(custom))
+        let ink = opaque(custom)
+        func center() -> [Int]? { h.export().map { pixel($0, 200, 96) } }
+        expect(center() == ink, "recoloring forces an opaque mask")
+        h.key("z", code: 6, flags: .command)
+        expect(center() == blue, "undo restores blue")
+        h.key("z", code: 6, flags: [.command, .shift])
+        expect(center() == ink, "redo restores the custom color")
+
+        modes.last?.performClick(nil)
+        expect(buttons().first(where: { $0.toolTip == "画笔涂抹" })?.isActive == true, "switching modes leaves the rectangle intact")
+        h.view.testing_applyStyle(.size(24))
+        h.drag(CGPoint(x: 110, y: 300), CGPoint(x: 280, y: 300))
+        h.click(CGPoint(x: 350, y: 300))
+        guard let brush = h.export() else { return expect(false, "brush export") }
+        write(brush, "mosaic.png")
+        h.screenshot().map { write($0, "mosaic-brush.png") }
+        expect(pixel(brush, 140, 520) == ink && pixel(brush, 620, 520) == ink && pixel(brush, 200, 96) == ink,
+               "a stroke and a single click use the remembered color without changing the rectangle")
+        expect((494...546).allSatisfy { y in (114...646).allSatisfy { x in
+            let p = pixel(brush, x, y)
+            return p == ink || p == pixel(original, x, y)
+        } }, "brush edges never blend with the light or dark background")
+
+        let next = CaptureHarness()
+        next.select(selection)
+        next.key("5", code: 23)
+        next.drag(CGPoint(x: 150, y: 120), CGPoint(x: 182, y: 120))
+        guard case let .magnifier(_, target, _)? = next.view.testing_items.last?.shape else { return expect(false, "draws a lens") }
+        next.key("4", code: 21)
+        next.drag(CGPoint(x: 90, y: 110), CGPoint(x: 220, y: 140))
+        guard case .mosaicRect? = next.view.testing_items.last?.shape else { return expect(false, "next capture starts in area mode") }
+        expect(next.view.testing_items.last?.color.isApproximately(custom) == true, "a new capture resets the mode but keeps the color")
+        let zoomed = next.export().map { pixel($0, Int((target.x - selection.minX) * 2), Int((target.y - selection.minY) * 2)) }
+        expect(zoomed == ink, "a magnifier cannot reproduce the hidden pixels")
+
+        // A fractional mask covers the same whole pixels at both scales, even at the rim of a lens.
+        let patch = CGRect(x: 65, y: 101, width: 90, height: 18)
+        let mask = AnnotationItem(shape: .mosaicRect(patch.insetBy(dx: 0.25, dy: 0.25)), color: custom, size: 24)
+        let lens = AnnotationItem(shape: .magnifier(source: CGPoint(x: 120, y: 110), target: CGPoint(x: 270.25, y: 110.5), radius: 30),
+                                  color: .red, size: 1)
+        func pixels(_ background: NSColor, scale: CGFloat) -> Data? {
+            let bounds = CGRect(x: 0, y: 0, width: 360, height: 200)
+            let base = NSImage(size: bounds.size, flipped: true) { rect in
+                NSColor.white.setFill()
+                rect.fill()
+                background.setFill()
+                patch.fill()
+                return true
+            }
+            let rep = Exporter.render(renderer: ContentRenderer(base: base, bounds: bounds), selection: bounds,
+                                      scale: scale, items: [mask, lens], translation: [])
+            return rep?.cgImage?.dataProvider?.data as Data?
+        }
+        for scale: CGFloat in [1, 2] {
+            let black = pixels(.black, scale: scale)
+            expect(black != nil && black == pixels(.white, scale: scale), "changing only hidden pixels leaves the entire \(scale)x image identical")
+        }
+    }
+
     @MainActor static func numberCaption() async {
         let h = CaptureHarness()
         h.select(CGRect(x: 20, y: 20, width: 760, height: 460))
@@ -460,6 +564,10 @@ enum FeatureChecks {
         let pin = PinManager.shared.pin(sampleRep(CGSize(width: 200, height: 100), color: .white), frame: CGRect(x: -4000, y: -4000, width: 200, height: 100))
         pin.setZoom(1.5, anchor: CGPoint(x: -4000, y: -3900), flash: false)
         let zoomedFrame = pin.frame
+        // Schedule a reply for the old image. The edit completes before the main actor runs it.
+        pin.translateUsesDefault = false
+        pin.translate = { $0 }
+        pin.toggleTranslation()
         guard let session = CaptureSession.beginPinEdit(pin, in: screen) else { return expect(false, "pin editing starts") }
         let view = session.testing_views[0]
         expect(!pin.isVisible, "the pin hides while its copy is being edited")
@@ -480,8 +588,17 @@ enum FeatureChecks {
         view.mouseDown(with: mouse(.leftMouseDown, CGPoint(x: local.minX + 20, y: local.minY + 20)))
         view.mouseDragged(with: mouse(.leftMouseDragged, CGPoint(x: local.minX + 120, y: local.minY + 70)))
         view.mouseUp(with: mouse(.leftMouseUp, CGPoint(x: local.minX + 120, y: local.minY + 70)))
+        key("4", 21)
+        view.testing_applyStyle(.color(.black))
+        let end = CGPoint(x: local.minX + 100, y: local.minY + 60)
+        view.mouseDown(with: mouse(.leftMouseDown, CGPoint(x: local.minX + 40, y: local.minY + 30)))
+        view.mouseDragged(with: mouse(.leftMouseDragged, end))
+        view.mouseUp(with: mouse(.leftMouseUp, end))
         let oldRep = pin.rep
         key("\r", 36)
+        for _ in 0..<100 where pin.isTranslating { try? await Task.sleep(for: .milliseconds(10)) }
+        expect(!pin.isTranslating && !pin.showsTranslation && pin.rep.color(atPoint: CGPoint(x: 70, y: 45))?.isApproximately(.black) == true,
+               "a late translation cannot overwrite a redacted pin")
         expect(session.isFinished && pin.isVisible, "Return finishes and shows the pin again")
         expect(pin.rep !== oldRep && pin.rep.size == CGSize(width: 200, height: 100), "the pin now has the annotated image at full size")
         let c = pin.rep.color(atPoint: CGPoint(x: 20, y: 45))!
@@ -751,6 +868,17 @@ enum FeatureChecks {
         for _ in 0..<300 where h.view.testing_ocrText == nil { try? await Task.sleep(for: .milliseconds(100)) }
         h.key("\u{1b}", code: 53)
         expect(h.view.testing_ocrText == nil && h.view.testing_selection != nil, "Esc closes the panel first, keeping the selection")
+
+        h.key("4", code: 21)
+        h.drag(CGPoint(x: 74, y: 104), CGPoint(x: 390, y: 130))
+        h.key("x", code: 7)
+        for _ in 0..<300 where h.view.testing_ocrText == nil { try? await Task.sleep(for: .milliseconds(100)) }
+        guard let masked = h.view.testing_ocrText else { return expect(false, "OCR still sees the unmasked lines") }
+        expect(masked.contains("Settings") && !masked.contains("Automatically") && !masked.contains("updates"),
+               "OCR uses the masked image even when the same selection was recognized earlier")
+        h.screenshot().map { write($0, "mosaic-ocr.png") }
+        h.view.undo(nil)
+        expect(h.view.testing_ocrText == nil, "changing the mask closes the stale OCR panel")
     }
 
     @MainActor static func scrollResultKeys() async {

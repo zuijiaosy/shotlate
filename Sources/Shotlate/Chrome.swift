@@ -726,12 +726,11 @@ struct StyleState {
     var color: NSColor
     var size: CGFloat
     var mosaicMode: MosaicMode
-    var mosaicEffect: MosaicEffect
     var options = ItemStyle()
 }
 
 enum StyleAction {
-    case size(CGFloat), color(NSColor), customColor, mosaicMode(MosaicMode), mosaicEffect(MosaicEffect)
+    case size(CGFloat), color(NSColor), customColor, mosaicMode(MosaicMode)
     /// Changes dash, arrowhead, rounded corners or text decoration.
     case options((inout ItemStyle) -> Void)
 }
@@ -828,7 +827,6 @@ final class StyleBarView: PanelView {
     private var colorButtons: [(NSColor, ChromeButton)] = []
     private let sizeLabel = NSTextField(labelWithString: "")
     private var modeButtons: [MosaicMode: ChromeButton] = [:]
-    private var effectButtons: [MosaicEffect: ChromeButton] = [:]
     private var customButton: ChromeButton?
     private var dashButtons: [DashStyle: ChromeButton] = [:]
     private var headButtons: [ArrowHead: ChromeButton] = [:]
@@ -866,7 +864,6 @@ final class StyleBarView: PanelView {
         sizeButtons = []
         colorButtons = []
         modeButtons = [:]
-        effectButtons = [:]
         customButton = nil
         dashButtons = [:]
         headButtons = [:]
@@ -874,15 +871,9 @@ final class StyleBarView: PanelView {
         roundedButton = nil
 
         if state.tool == .mosaic {
-            for (mode, symbol, tip) in [(MosaicMode.brush, "paintbrush.pointed", "画笔涂抹"), (.rect, "rectangle.dashed", "框选区域")] {
+            for (mode, symbol, tip) in [(MosaicMode.rect, "rectangle.dashed", "框选区域"), (.brush, "paintbrush.pointed", "画笔涂抹")] {
                 let b = ChromeButton(image: symbolImage(symbol, size: 13), tooltip: tip, size: 28) { [unowned self] in self.handler(.mosaicMode(mode)) }
                 modeButtons[mode] = b
-                stack.addArrangedSubview(b)
-            }
-            stack.addArrangedSubview(separator(height: 16))
-            for (effect, symbol, tip) in [(MosaicEffect.pixelate, "square.grid.3x3.fill", "格子"), (.blur, "drop.fill", "毛玻璃")] {
-                let b = ChromeButton(image: symbolImage(symbol, size: 13), tooltip: tip, size: 28) { [unowned self] in self.handler(.mosaicEffect(effect)) }
-                effectButtons[effect] = b
                 stack.addArrangedSubview(b)
             }
             if state.mosaicMode == .brush {
@@ -892,16 +883,16 @@ final class StyleBarView: PanelView {
         } else {
             addSizeButtons(state.tool)
             addOptionButtons(state.tool)
-            stack.addArrangedSubview(separator(height: 16))
-            for color in StyleState.palette {
-                let b = ChromeButton(image: swatch(color), tooltip: "颜色", size: 24) { [unowned self] in self.handler(.color(color)) }
-                colorButtons.append((color, b))
-                stack.addArrangedSubview(b)
-            }
-            let custom = ChromeButton(image: rainbowSwatch(), tooltip: "自定义颜色", size: 24) { [unowned self] in self.handler(.customColor) }
-            customButton = custom
-            stack.addArrangedSubview(custom)
         }
+        stack.addArrangedSubview(separator(height: 16))
+        for color in StyleState.palette {
+            let b = ChromeButton(image: swatch(color), tooltip: "颜色", size: 24) { [unowned self] in self.handler(.color(color)) }
+            colorButtons.append((color, b))
+            stack.addArrangedSubview(b)
+        }
+        let custom = ChromeButton(image: rainbowSwatch(), tooltip: "自定义颜色", size: 24) { [unowned self] in self.handler(.customColor) }
+        customButton = custom
+        stack.addArrangedSubview(custom)
         update(state)
 
         stack.layoutSubtreeIfNeeded()
@@ -972,7 +963,6 @@ final class StyleBarView: PanelView {
         for (decoration, b) in textButtons { b.isActive = decoration == state.options.text }
         roundedButton?.isActive = state.options.rounded
         for (mode, b) in modeButtons { b.isActive = mode == state.mosaicMode }
-        for (effect, b) in effectButtons { b.isActive = effect == state.mosaicEffect }
     }
 
     override func caretDidChange() {

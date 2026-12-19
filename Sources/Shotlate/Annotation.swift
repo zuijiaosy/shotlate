@@ -67,7 +67,7 @@ enum Tool: String, CaseIterable {
     var isFreehand: Bool { self == .pen || self == .mosaic }
 }
 
-enum MosaicMode: String { case brush, rect }
+enum MosaicMode: String { case rect, brush }
 
 /// Stroke pattern for rectangles, arrows and the pen.
 enum DashStyle: String, Codable, CaseIterable { case solid, dashed, dotted }
@@ -84,9 +84,6 @@ struct ItemStyle: Equatable, Codable {
     var arrowHead: ArrowHead = .tapered
     var rounded = false
     var text: TextDecoration = .plain
-}
-enum MosaicEffect: String, Codable {
-    case pixelate, blur
 }
 
 enum Shape: Equatable, Codable {
@@ -107,7 +104,6 @@ struct AnnotationItem: Equatable {
     var shape: Shape
     var color: NSColor
     var size: CGFloat
-    var effect: MosaicEffect = .pixelate
     var style = ItemStyle()
 
     var tool: Tool {
@@ -358,7 +354,6 @@ struct TranslatedBlock {
 struct ContentRenderer {
     let base: NSImage
     let bounds: CGRect
-    let effect: (MosaicEffect) -> NSImage
 
     func draw(items: [AnnotationItem], translation: [TranslatedBlock]) {
         drawBase()
@@ -373,14 +368,21 @@ struct ContentRenderer {
     /// On screen the overlay is a transparent layer above the screenshot, which is a separate layer.
     func drawOverlays(items: [AnnotationItem], draft: AnnotationItem?, hiddenID: UUID?, translation: [TranslatedBlock]) {
         for block in translation { Self.draw(block) }
+        // Only a magnifier needs a separate pass over the masks in its source area.
+        func masks(in rect: CGRect) -> [AnnotationItem] {
+            func overlaps(_ item: AnnotationItem) -> Bool { item.tool == .mosaic && item.bounds.intersects(rect) }
+            var result = items.filter(overlaps)
+            if let draft, overlaps(draft) { result.append(draft) }
+            return result
+        }
         var number = 0
         for item in items {
             if case .number = item.shape { number += 1 }
-            if item.id != hiddenID { draw(item, number: number) }
+            if item.id != hiddenID { draw(item, number: number, masks: masks) }
         }
         if let draft {
             if case .number = draft.shape { number += 1 }
-            draw(draft, number: number)
+            draw(draft, number: number, masks: masks)
         }
     }
 
@@ -409,16 +411,23 @@ struct ContentRenderer {
         return NSAttributedString(string: text, attributes: [.font: font, .foregroundColor: color, .paragraphStyle: paragraph])
     }
 
-    func draw(_ item: AnnotationItem, number: Int) {
+    private func draw(_ item: AnnotationItem, number: Int, masks: (CGRect) -> [AnnotationItem]) {
         guard let cg = NSGraphicsContext.current?.cgContext else { return }
         cg.saveGState()
         defer { cg.restoreGState() }
-        cg.setStrokeColor(item.color.cgColor)
-        cg.setFillColor(item.color.cgColor)
+        let isMask = item.tool == .mosaic
+        let color = (isMask ? item.color.withAlphaComponent(1) : item.color).cgColor
+        cg.setStrokeColor(color)
+        cg.setFillColor(color)
         cg.setLineWidth(item.size)
         cg.setLineCap(.round)
         cg.setLineJoin(.round)
-        Self.applyDash(item.style.dash, size: item.size, to: cg)
+        if isMask {
+            // Redaction must not blend with the original, even along the edge of a stroke.
+            cg.setShouldAntialias(false)
+        } else {
+            Self.applyDash(item.style.dash, size: item.size, to: cg)
+        }
 
         switch item.shape {
         case let .rectangle(r):
@@ -439,17 +448,14 @@ struct ContentRenderer {
             } else {
                 Self.drawArrow([a, b], head: item.style.arrowHead, size: item.size, in: cg)
             }
-        case let .pen(points):
+        case let .mosaicRect(r):
+            // Cover every touched pixel, including fractional edges at the export scale.
+            cg.fill(cg.convertToUserSpace(cg.convertToDeviceSpace(r).integral))
+        case let .mosaicBrush(points) where points.count == 1:
+            cg.fillEllipse(in: CGRect(origin: points[0], size: .zero).insetBy(dx: -item.size / 2, dy: -item.size / 2))
+        case let .pen(points), let .mosaicBrush(points):
             cg.addPath(Self.smoothPath(points))
             cg.strokePath()
-        case let .mosaicRect(r):
-            cg.clip(to: r)
-            effect(item.effect).draw(in: bounds, from: .zero, operation: .copy, fraction: 1, respectFlipped: true, hints: nil)
-        case let .mosaicBrush(points):
-            cg.addPath(Self.smoothPath(points.count == 1 ? [points[0], points[0]] : points))
-            cg.replacePathWithStrokedPath()
-            cg.clip()
-            effect(item.effect).draw(in: bounds, from: .zero, operation: .copy, fraction: 1, respectFlipped: true, hints: nil)
         case let .text(text, origin, width):
             var attributes = AnnotationItem.textAttributes(color: item.color, size: item.size)
             switch item.style.text {
@@ -476,8 +482,12 @@ struct ContentRenderer {
                 cg.strokeLineSegments(between: [CGPoint(x: source.x + dx / distance * radius, y: source.y + dy / distance * radius),
                                                 CGPoint(x: target.x - dx / distance * lens, y: target.y - dy / distance * lens)])
             }
-            cg.strokeEllipse(in: CGRect(x: source.x - radius, y: source.y - radius, width: radius * 2, height: radius * 2))
+            let sourceRect = CGRect(x: source.x - radius, y: source.y - radius, width: radius * 2, height: radius * 2)
+            cg.strokeEllipse(in: sourceRect)
             let lensRect = CGRect(x: target.x - lens, y: target.y - lens, width: lens * 2, height: lens * 2)
+            // Mask at the original pixel grid before zooming. Redrawing a mask at 2x can expose edge pixels.
+            let crop = cg.convertToUserSpace(cg.convertToDeviceSpace(sourceRect).integral).intersection(bounds)
+            let scale = abs(cg.ctm.a)
             cg.saveGState()
             cg.addEllipse(in: lensRect)
             cg.clip()
@@ -486,7 +496,16 @@ struct ContentRenderer {
             cg.scaleBy(x: AnnotationItem.magnification, y: AnnotationItem.magnification)
             cg.translateBy(x: -source.x, y: -source.y)
             cg.interpolationQuality = .none
-            drawBase()
+            let sourceMasks = masks(crop)
+            if sourceMasks.isEmpty {
+                drawBase()
+            } else if let masked = Exporter.render(renderer: self, selection: crop, scale: scale, items: sourceMasks, translation: []) {
+                masked.draw(in: crop, from: .zero, operation: .copy, fraction: 1, respectFlipped: true, hints: nil)
+            } else {
+                // Never fall back to the unmasked image if the crop cannot be allocated.
+                cg.setFillColor(NSColor.black.cgColor)
+                cg.fill(crop)
+            }
             cg.restoreGState()
             cg.setShadow(offset: CGSize(width: 0, height: -2), blur: 6, color: NSColor.black.withAlphaComponent(0.35).cgColor)
             cg.strokeEllipse(in: lensRect)

@@ -1,10 +1,11 @@
 import AppKit
-import CoreImage
 import ShotlateCore
 
 /// Style choices remembered across captures. Color and size are kept per tool, and saved across launches.
 enum StyleMemory {
-    private static let defaults = UserDefaults.standard
+    // The website demo changes colors and widths, even when run from the installed app.
+    private static let defaults = CommandLine.arguments.dropFirst().first == "--ui-demo"
+        ? UserDefaults(suiteName: UIDemo.styleDomain)! : UserDefaults.standard
 
     static func color(for tool: Tool) -> NSColor {
         guard let rgba = (defaults.dictionary(forKey: "style.colors") as? [String: [Double]])?[tool.rawValue], rgba.count == 4 else {
@@ -39,8 +40,6 @@ enum StyleMemory {
         }
         set { defaults.set(Dictionary(uniqueKeysWithValues: newValue.map { ($0.key.rawValue, Double($0.value)) }), forKey: "style.sizes") }
     }
-    static var mosaicMode: MosaicMode = .brush
-    static var mosaicEffect: MosaicEffect = .pixelate
     static var hexColor = true
     static var lastSelection: [CGDirectDisplayID: CGRect] = [:]
 
@@ -57,11 +56,16 @@ private enum Drag {
     case resizingItem(ItemHandle, AnnotationItem, CGPoint)
 }
 
+private struct RecognitionInput: Equatable {
+    let rect: CGRect
+    let masks: [AnnotationItem]
+}
+
 private enum TranslationState {
     case none
     case loading
-    case shown([TranslatedBlock], CGRect)
-    case hidden([TranslatedBlock], CGRect)
+    case shown([TranslatedBlock], RecognitionInput)
+    case hidden([TranslatedBlock], RecognitionInput)
 }
 
 enum OutputAction {
@@ -86,9 +90,8 @@ final class CaptureView: NSView {
     private let snapshot: CGImage
     private let baseImage: NSImage
     private let windowRects: [CGRect]
-    private var effectImages: [MosaicEffect: NSImage] = [:]
     private var renderer: ContentRenderer {
-        ContentRenderer(base: baseImage, bounds: bounds, effect: { [unowned self] in self.effectImage($0) })
+        ContentRenderer(base: baseImage, bounds: bounds)
     }
 
     /// Pixels per point of the frozen image.
@@ -104,16 +107,26 @@ final class CaptureView: NSView {
     private var shiftDown = false
 
     // Annotations
-    private var items: [AnnotationItem] = []
+    private var items: [AnnotationItem] = [] {
+        didSet {
+            if ocrBoxesVisible, recognition?.input.masks != recognitionInput.masks { closeOCRPanel() }
+        }
+    }
     private var selectedID: UUID?
     private var hoveredID: UUID?
     private var draft: AnnotationItem?
+    /// Copy, pin and OCR can all be triggered before mouse-up.
+    private var itemsForOutput: [AnnotationItem] {
+        guard let draft, draft.tool == .mosaic else { return items }
+        return items + [draft]
+    }
     private var undoStack: [[AnnotationItem]] = []
     private var redoStack: [[AnnotationItem]] = []
     private var changeStart: [AnnotationItem]?
     private var coalesceWork: DispatchWorkItem?
     private var scrollAccumulator: CGFloat = 0
     private var tool: Tool?
+    private var mosaicMode: MosaicMode = .rect
     private var textEditor: TextEditorView?
     private var editingID: UUID?
     /// The number badge whose caption is being typed, reselected if the caption is left empty.
@@ -123,7 +136,7 @@ final class CaptureView: NSView {
     private var editingStyle = StyleMemory.style(for: .text)
 
     // Translation
-    private var recognition: (rect: CGRect, result: RecognitionResult)?
+    private var recognition: (input: RecognitionInput, result: RecognitionResult)?
     private var translationState = TranslationState.none
     private var recognitionTask: Task<Void, Never>?
     private var pendingBlockRects: [CGRect] = []
@@ -319,35 +332,18 @@ final class CaptureView: NSView {
         }
     }
 
-    private func effectImage(_ effect: MosaicEffect) -> NSImage {
-        if let cached = effectImages[effect] { return cached }
-        let input = CIImage(cgImage: snapshot)
-        let output: CIImage?
-        switch effect {
-        case .pixelate:
-            let filter = CIFilter(name: "CIPixellate")!
-            filter.setValue(input, forKey: kCIInputImageKey)
-            filter.setValue(max(8, 9 * scale), forKey: kCIInputScaleKey)
-            filter.setValue(CIVector(x: 0, y: 0), forKey: kCIInputCenterKey)
-            output = filter.outputImage
-        case .blur:
-            let filter = CIFilter(name: "CIGaussianBlur")!
-            filter.setValue(input.clampedToExtent(), forKey: kCIInputImageKey)
-            filter.setValue(9 * scale, forKey: kCIInputRadiusKey)
-            output = filter.outputImage
-        }
-        guard let output, let cg = CIContext().createCGImage(output.cropped(to: input.extent), from: input.extent)
-        else { return baseImage }
-        let image = NSImage(cgImage: cg, size: bounds.size)
-        effectImages[effect] = image
-        return image
-    }
-
     /// Marks the area around `rects` for redraw; used on hot paths instead of redrawing the whole screen.
     private func invalidate(_ rects: CGRect..., margin: CGFloat = 12) {
         let union = rects.filter { !$0.isNull }.reduce(CGRect.null) { $0.union($1) }
         guard !union.isNull else { return }
         setNeedsDisplay(union.insetBy(dx: -margin, dy: -margin))
+        // A changing mask can also affect a lens elsewhere on the canvas.
+        for item in items {
+            if case let .magnifier(source, _, radius) = item.shape,
+               CGRect(origin: source, size: .zero).insetBy(dx: -radius, dy: -radius).intersects(union) {
+                setNeedsDisplay(item.bounds)
+            }
+        }
     }
 
     // MARK: - Items
@@ -440,8 +436,8 @@ final class CaptureView: NSView {
             redoStack.append(items)
             items = previous
             if item(selectedID) == nil { selectedID = nil }
-        } else if case let .shown(blocks, rect) = translationState {
-            translationState = .hidden(blocks, rect)
+        } else if case let .shown(blocks, input) = translationState {
+            translationState = .hidden(blocks, input)
             toolbar.translateButton.isActive = false
         }
         updateHistoryButtons()
@@ -709,7 +705,7 @@ final class CaptureView: NSView {
     override func scrollWheel(with event: NSEvent) {
         guard hasSelection, let tool = textEditor != nil ? .text : selectedTool ?? tool else { return }
         if tool == .mosaic {
-            let brush = item(selectedID).map { $0.shape.isMosaicBrush } ?? (StyleMemory.mosaicMode == .brush)
+            let brush = item(selectedID).map { $0.shape.isMosaicBrush } ?? (mosaicMode == .brush)
             guard brush else { return }
         }
         scrollAccumulator += event.hasPreciseScrollingDeltas ? event.scrollingDeltaY / 6 : event.scrollingDeltaY
@@ -749,6 +745,7 @@ final class CaptureView: NSView {
         hasSelection = false
         selection = .zero
         tool = nil
+        mosaicMode = .rect
         toolbar.setActiveTool(nil)
         items = []
         undoStack = []
@@ -797,13 +794,13 @@ final class CaptureView: NSView {
             draft = AnnotationItem(shape: .magnifier(source: p, target: p, radius: 0), color: color, size: size)
             drag = .drawing(p)
         case .mosaic:
-            let effect = StyleMemory.mosaicEffect
-            if StyleMemory.mosaicMode == .brush {
-                let item = AnnotationItem(shape: .mosaicBrush([p]), color: color, size: size, effect: effect)
+            if ocrBoxesVisible { closeOCRPanel() }
+            if mosaicMode == .brush {
+                let item = AnnotationItem(shape: .mosaicBrush([p]), color: color, size: size)
                 draft = item
                 invalidate(item.bounds)
             } else {
-                draft = AnnotationItem(shape: .mosaicRect(CGRect(origin: p, size: .zero)), color: color, size: size, effect: effect)
+                draft = AnnotationItem(shape: .mosaicRect(CGRect(origin: p, size: .zero)), color: color, size: size)
             }
             drag = .drawing(p)
         case .rectangle:
@@ -938,16 +935,15 @@ final class CaptureView: NSView {
     private var currentStyle: StyleState? {
         if textEditor != nil {
             return StyleState(tool: .text, color: editingColor, size: editingSize,
-                              mosaicMode: StyleMemory.mosaicMode, mosaicEffect: StyleMemory.mosaicEffect, options: editingStyle)
+                              mosaicMode: mosaicMode, options: editingStyle)
         }
         if let item = item(selectedID) {
             return StyleState(tool: item.tool, color: item.color, size: item.size,
-                              mosaicMode: item.shape.isMosaicBrush ? .brush : .rect, mosaicEffect: item.effect, options: item.style)
+                              mosaicMode: item.shape.isMosaicBrush ? .brush : .rect, options: item.style)
         }
         guard let tool else { return nil }
         return StyleState(tool: tool, color: StyleMemory.color(for: tool), size: StyleMemory.size(for: tool),
-                          mosaicMode: StyleMemory.mosaicMode, mosaicEffect: StyleMemory.mosaicEffect,
-                          options: StyleMemory.style(for: tool))
+                          mosaicMode: mosaicMode, options: StyleMemory.style(for: tool))
     }
 
     private func applyStyle(_ action: StyleAction) {
@@ -977,8 +973,11 @@ final class CaptureView: NSView {
         switch action {
         case .size: StyleMemory.sizes[styleTool] = clampedSize
         case let .color(c): StyleMemory.setColor(c, for: styleTool)
-        case let .mosaicMode(m): StyleMemory.mosaicMode = m
-        case let .mosaicEffect(e): StyleMemory.mosaicEffect = e
+        case let .mosaicMode(mode):
+            // The mode applies to the next mark, not the currently selected shape.
+            mosaicMode = mode
+            setTool(.mosaic)
+            return
         case .options: break
         case .customColor: break
         }
@@ -999,12 +998,10 @@ final class CaptureView: NSView {
                 var item = self.items[index]
                 if let clampedSize { item.size = clampedSize }
                 if case let .color(c) = action { item.color = c }
-                if case let .mosaicEffect(e) = action { item.effect = e }
                 if let newOptions { item.style = newOptions }
                 self.replaceItem(item)
             }
             if coalesce { coalescedChange(change) } else { mutate(change) }
-            if case .mosaicEffect = action { needsDisplay = true }
         }
         layoutChrome()
     }
@@ -1322,19 +1319,29 @@ final class CaptureView: NSView {
 
     // MARK: - OCR and translation
 
-    private func cropSelection() -> CGImage? {
-        let r = CGRect(x: selection.minX * scale, y: selection.minY * scale,
-                       width: selection.width * scale, height: selection.height * scale).integral
+    private var recognitionInput: RecognitionInput {
+        RecognitionInput(rect: selection, masks: itemsForOutput.filter { $0.tool == .mosaic })
+    }
+
+    private func cropSelection(_ input: RecognitionInput) -> CGImage? {
+        // Keep annotations out of OCR except for redactions, including when translating online.
+        if !input.masks.isEmpty {
+            return Exporter.render(renderer: renderer, selection: input.rect, scale: scale,
+                                   items: input.masks, translation: [])?.cgImage
+        }
+        let r = CGRect(x: input.rect.minX * scale, y: input.rect.minY * scale,
+                       width: input.rect.width * scale, height: input.rect.height * scale).integral
         return snapshot.cropping(to: r)
     }
 
-    /// Runs Vision once per selection rect; OCR and translation share the result.
-    private func recognize() async throws -> RecognitionResult {
-        if let recognition, recognition.rect == selection { return recognition.result }
-        guard let crop = cropSelection() else { throw CocoaError(.featureUnsupported) }
-        let rect = selection
-        let result = try await TextRecognizer.recognize(crop, selection: rect)
-        recognition = (rect, result)
+    /// OCR and translation can only share results while the selection and its masks match.
+    private func recognize(_ input: RecognitionInput) async throws -> RecognitionResult {
+        guard !Task.isCancelled, input == recognitionInput else { throw CancellationError() }
+        if let recognition, recognition.input == input { return recognition.result }
+        guard let crop = cropSelection(input) else { throw CocoaError(.featureUnsupported) }
+        let result = try await TextRecognizer.recognize(crop, selection: input.rect)
+        guard !Task.isCancelled, input == recognitionInput else { throw CancellationError() }
+        recognition = (input, result)
         return result
     }
 
@@ -1354,7 +1361,7 @@ final class CaptureView: NSView {
         recognitionTask = Task { @MainActor in
             defer { recognitionTask = nil }
             do {
-                let result = try await recognize()
+                let result = try await recognize(recognitionInput)
                 let text = result.plainText
                 guard !text.isEmpty else {
                     showToast("没有识别到文字")
@@ -1366,6 +1373,8 @@ final class CaptureView: NSView {
                 invalidate(selection)
                 layoutChrome()
                 toast.hide()
+            } catch is CancellationError {
+                toast.hide()
             } catch {
                 showToast("文字识别失败：\(error.localizedDescription)")
             }
@@ -1375,18 +1384,19 @@ final class CaptureView: NSView {
     var testing_ocrText: String? { ocrPanel.isHidden ? nil : ocrPanel.textView.string }
 
     private func runTranslation() {
+        let input = recognitionInput
         switch translationState {
         case .loading:
             return
-        case let .shown(blocks, rect) where rect == selection:
-            translationState = .hidden(blocks, rect)
+        case let .shown(blocks, previous) where previous.rect == selection:
+            translationState = .hidden(blocks, previous)
             toolbar.translateButton.isActive = false
             showToast("显示原文", duration: 1)
             updateHistoryButtons()
             invalidate(selection)
             return
-        case let .hidden(blocks, rect) where rect == selection:
-            translationState = .shown(blocks, rect)
+        case let .hidden(blocks, previous) where previous == input:
+            translationState = .shown(blocks, input)
             toolbar.translateButton.isActive = true
             showToast("显示译文", duration: 1)
             updateHistoryButtons()
@@ -1406,15 +1416,13 @@ final class CaptureView: NSView {
         translationState = .loading
         toolbar.translateButton.isActive = true
         showToast("正在识别文字…", duration: nil)
-        let rect = selection
-
         recognitionTask = Task { @MainActor in
             defer {
                 recognitionTask = nil
                 stopShimmer()
             }
             do {
-                let result = try await recognize()
+                let result = try await recognize(input)
                 let blocks = TextBlockBuilder.group(result.lines).filter { TextBlockBuilder.shouldTranslate($0.text) }
                 guard !blocks.isEmpty else {
                     translationState = previous
@@ -1429,14 +1437,14 @@ final class CaptureView: NSView {
                 let translations = try await TranslationService.cache.translate(items, config: config) {
                     try await Translator.translate($0, config: config)
                 }
-                guard let crop = cropSelection(), rect == selection else {
+                guard input == recognitionInput, let crop = cropSelection(input) else {
                     translationState = previous
                     toolbar.translateButton.isActive = false
                     showToast("选区已改变，请重新翻译")
                     return
                 }
-                let laidOut = TranslationLayout.layout(blocks: blocks, translations: translations, crop: crop, selection: rect)
-                translationState = .shown(laidOut, rect)
+                let laidOut = TranslationLayout.layout(blocks: blocks, translations: translations, crop: crop, selection: input.rect)
+                translationState = .shown(laidOut, input)
                 let missing = blocks.count - laidOut.count
                 showToast(missing > 0 ? "已翻译 \(laidOut.count) 段，\(missing) 段没有返回译文" : "已翻译 \(laidOut.count) 段 · Y 切换原文",
                           duration: missing > 0 ? 3 : 2)
@@ -1444,6 +1452,8 @@ final class CaptureView: NSView {
                 invalidate(selection)
             } catch is CancellationError {
                 translationState = previous
+                toolbar.translateButton.isActive = isTranslationShown
+                toast.hide()
             } catch {
                 translationState = previous
                 toolbar.translateButton.isActive = isTranslationShown
@@ -1478,7 +1488,7 @@ final class CaptureView: NSView {
 
     /// The image that copy/save would produce right now.
     func exportImage() -> NSBitmapImageRep? {
-        Exporter.render(renderer: renderer, selection: selection, scale: scale, items: items, translation: visibleTranslation)
+        Exporter.render(renderer: renderer, selection: selection, scale: scale, items: itemsForOutput, translation: visibleTranslation)
     }
 
     /// The selection in global screen coordinates.

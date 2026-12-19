@@ -5,8 +5,11 @@ import AppKit
 ///
 ///   Shotlate --ui-demo background.png output-directory
 enum UIDemo {
+    static let styleDomain = "app.shotlate.UIDemo.\(UUID().uuidString)"
+
     @MainActor
     static func run(input: URL, outputDirectory: URL) async {
+        defer { UserDefaults.standard.removePersistentDomain(forName: styleDomain) }
         try? FileManager.default.createDirectory(at: outputDirectory, withIntermediateDirectories: true)
 
         // Place the sample at the top-left of a larger canvas so the toolbar has room.
@@ -85,14 +88,14 @@ enum UIDemo {
         shot("selected")
 
         key("1", code: 18)
-        drag(CGPoint(x: 96, y: 120), CGPoint(x: 330, y: 170), capture: nil)
+        drag(CGPoint(x: 96, y: 124), CGPoint(x: 308, y: 168))
         shot("rectangle-selected")
 
         key("2", code: 19)
         drag(CGPoint(x: 560, y: 110), CGPoint(x: 420, y: 150))
         key("4", code: 21)
-        drag(CGPoint(x: 100, y: 196), CGPoint(x: 300, y: 196))
-        shot("mosaic-brush")
+        drag(CGPoint(x: 200, y: 185), CGPoint(x: 360, y: 210))
+        shot("mosaic-rect")
 
         func type(_ text: String) {
             (window.firstResponder as? NSTextView)?.insertText(text, replacementRange: NSRange(location: NSNotFound, length: 0))
@@ -106,10 +109,10 @@ enum UIDemo {
         shot("numbers")
         key("\u{1b}", code: 53) // commit the caption
         key("3", code: 20)
-        drag(CGPoint(x: 460, y: 250), CGPoint(x: 660, y: 290))
+        drag(CGPoint(x: 446, y: 250), CGPoint(x: 650, y: 250))
 
         key("6", code: 22)
-        click(CGPoint(x: 420, y: 320))
+        click(CGPoint(x: 360, y: 294))
         if let editor = window.firstResponder as? NSTextView {
             editor.insertText("Shotlate 标注\n第二行", replacementRange: NSRange(location: NSNotFound, length: 0))
         }
@@ -119,9 +122,9 @@ enum UIDemo {
         key("\u{1b}", code: 53) // drop tool
         shot("after-escape-steps")
 
-        // Select the rectangle by its outline, move it, then make it thicker with the wheel.
+        // Widen the rectangle by its left handle, then make it thicker with the wheel.
         click(CGPoint(x: 96, y: 145))
-        drag(CGPoint(x: 96, y: 145), CGPoint(x: 116, y: 225))
+        drag(CGPoint(x: 96, y: 145), CGPoint(x: 88, y: 145))
         for _ in 0..<4 {
             let wheel = CGEvent(scrollWheelEvent2Source: nil, units: .line, wheelCount: 1, wheel1: 1, wheel2: 0, wheel3: 0)!
             view.scrollWheel(with: NSEvent(cgEvent: wheel)!)
@@ -144,21 +147,23 @@ enum UIDemo {
         await pump(0.1)
         shot("translate-without-key")
 
-        // Frosted-glass mosaic over the button, then delete badge 1 so badge 2 renumbers to 1.
+        // Brush over the profile name, then delete badge 1 so badge 2 renumbers to 1.
         key("\u{1b}", code: 53)
         key("4", code: 21)
-        view.testing_applyStyle(.mosaicMode(.rect))
-        view.testing_applyStyle(.mosaicEffect(.blur))
-        drag(CGPoint(x: 540, y: 285), CGPoint(x: 690, y: 330))
+        view.testing_applyStyle(.mosaicMode(.brush))
+        view.testing_applyStyle(.color(StyleState.palette[4]))
+        drag(CGPoint(x: 600, y: 294), CGPoint(x: 644, y: 294), steps: 1)
         key("\u{1b}", code: 53)
         key("\u{1b}", code: 53)
         click(CGPoint(x: 265, y: 110))
         key("", code: 51)
         click(CGPoint(x: 320, y: 110)) // and its caption, a text item of its own
         key("", code: 51)
-        shot("blur-mosaic-renumbered")
+        key("4", code: 21)
+        view.testing_applyStyle(.mosaicMode(.rect))
+        shot("solid-mosaic-renumbered")
 
-        // Deselect, then shrink the selection's right edge and grow its bottom edge by keyboard.
+        // Drop the tool, then shrink the selection's right edge and grow its bottom edge by keyboard.
         key("\u{1b}", code: 53)
         for _ in 0..<20 { key("", code: 124, flags: .shift) }
         for _ in 0..<20 { key("", code: 125, flags: .command) }

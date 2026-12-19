@@ -283,7 +283,7 @@ final class PinWindow: NSPanel {
     /// The untranslated and translated pictures once translated; `Y` switches between them.
     private var translationPair: (original: NSBitmapImageRep, translated: NSBitmapImageRep)?
     private(set) var showsTranslation = false
-    private var isTranslating = false
+    private(set) var isTranslating = false
     /// Replaceable for the self-checks, which translate without a network.
     var translate: (NSBitmapImageRep) async throws -> NSBitmapImageRep = { try await ImageTranslator.translate($0) }
 
@@ -307,6 +307,8 @@ final class PinWindow: NSPanel {
             defer { isTranslating = false }
             do {
                 let translated = try await translate(original)
+                // A pin may have been edited or redacted while translation was in flight.
+                guard rep === original else { return }
                 translationPair = (original, translated)
                 showsTranslation = true
                 swapImage(translated)
